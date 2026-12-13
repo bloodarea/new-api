@@ -1,0 +1,132 @@
+name: Verify dashboard HTML cache PR
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-html-cache-pr
+jobs:
+  verify:
+    if: github.repository == 'bloodarea/new-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: QuantumNous/new-api
+          ref: eb34206a16231ab7ba2ad86c1f9390fd446b0ead
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prove the regression and verify the fix
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          patch="$RUNNER_TEMP/dashboard-cache.patch"
+          cat >"$patch" <<'CACHE_PATCH'
+          diff --git a/middleware/cache.go b/middleware/cache.go
+          index 1a9dff8..23a2419 100644
+          --- a/middleware/cache.go
+          +++ b/middleware/cache.go
+          @@ -6,9 +6,11 @@ import (
+           
+           func Cache() func(c *gin.Context) {
+           	return func(c *gin.Context) {
+          -		if c.Request.RequestURI == "/" {
+          -			c.Header("Cache-Control", "no-cache")
+          -		} else {
+          +		// HTML entry points must not outlive a deployment that replaces the chunks they reference.
+          +		switch c.Request.URL.Path {
+          +		case "/", "/index.html":
+          +			c.Header("Cache-Control", "no-store")
+          +		default:
+           			c.Header("Cache-Control", "max-age=604800") // one week
+           		}
+           		c.Header("Cache-Version", "b688f2fb5be447c25e5aa3bd063087a83db32a288bf6a4f35f2d8db310e40b14")
+          diff --git a/router/plugin_router_test.go b/router/plugin_router_test.go
+          index 3005ae9..9902805 100644
+          --- a/router/plugin_router_test.go
+          +++ b/router/plugin_router_test.go
+          @@ -1261,10 +1261,35 @@ func TestWebFallbackDoesNotCacheMissingAPIOrAssets(t *testing.T) {
+           			assert.NotContains(t, response.Header().Get("Cache-Control"), "604800")
+           		})
+           	}
+          -	page := performPluginRequest(outer, http.MethodGet, "/security")
+          -	assert.Equal(t, http.StatusOK, page.Code)
+          -	assert.Equal(t, "dashboard", page.Body.String())
+          -	assert.Equal(t, "no-cache", page.Header().Get("Cache-Control"))
+          +	for _, path := range []string{"/", "/?from=bookmark", "/security"} {
+          +		t.Run(path, func(t *testing.T) {
+          +			page := performPluginRequest(outer, http.MethodGet, path)
+          +			assert.Equal(t, http.StatusOK, page.Code)
+          +			assert.Equal(t, "dashboard", page.Body.String())
+          +			assert.Equal(t, "no-store", page.Header().Get("Cache-Control"))
+          +		})
+          +	}
+          +}
+          +
+          +func TestDashboardCacheEntryPointHeaders(t *testing.T) {
+          +	outer := gin.New()
+          +	outer.NoRoute(middleware.Cache(), func(c *gin.Context) { c.Status(http.StatusOK) })
+          +	for _, tc := range []struct {
+          +		path string
+          +		want string
+          +	}{
+          +		{"/", "no-store"},
+          +		{"/?from=bookmark", "no-store"},
+          +		{"/index.html", "no-store"},
+          +		{"/index.html?from=bookmark", "no-store"},
+          +		{"/static/js/index.1234567890.js", "max-age=604800"},
+          +	} {
+          +		t.Run(tc.path, func(t *testing.T) {
+          +			res := performPluginRequest(outer, http.MethodGet, tc.path)
+          +			assert.Equal(t, http.StatusOK, res.Code)
+          +			assert.Equal(t, tc.want, res.Header().Get("Cache-Control"))
+          +		})
+          +	}
+           }
+           
+           func TestSecurityRoutesDisableCachingBeforeAuthentication(t *testing.T) {
+          diff --git a/router/web-router.go b/router/web-router.go
+          index d5f47fd..585f349 100644
+          --- a/router/web-router.go
+          +++ b/router/web-router.go
+          @@ -40,7 +40,7 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
+           				controller.RelayNotFound(c)
+           				return
+           			}
+          -			c.Header("Cache-Control", "no-cache")
+          +			c.Header("Cache-Control", "no-store")
+           			c.Data(http.StatusOK, "text/html; charset=utf-8", assets.IndexPage)
+           		},
+           	)
+          CACHE_PATCH
+          git apply --check "$patch"
+          git apply --include=router/plugin_router_test.go "$patch"
+          cases='^(TestDashboardCacheEntryPointHeaders|TestWebFallbackDoesNotCacheMissingAPIOrAssets)$'
+          before="$RUNNER_TEMP/dashboard-cache-before.log"
+          if go test ./router -run "$cases" -count=1 -v >"$before" 2>&1; then
+            cat "$before"
+            echo '::error::Regression assertions unexpectedly passed before the fix'
+            exit 1
+          fi
+          cat "$before"
+          grep -F -- '--- FAIL: TestDashboardCacheEntryPointHeaders' "$before"
+          grep -F -- '--- FAIL: TestWebFallbackDoesNotCacheMissingAPIOrAssets' "$before"
+          git apply -R --include=router/plugin_router_test.go "$patch"
+          git apply "$patch"
+          git diff --check
+          test -z "$(gofmt -l middleware/cache.go router/web-router.go router/plugin_router_test.go)"
+          go test ./router -run '^(TestDashboardCacheEntryPointHeaders|TestWebFallbackDoesNotCacheMissingAPIOrAssets|TestWebCacheHeadersDoNotLeakOntoPluginRoutes)$' -count=1 -v
+      - name: Publish only the tested code diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add middleware/cache.go router/web-router.go router/plugin_router_test.go
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'fix(web): prevent storage of dashboard HTML'
+          gh auth setup-git --hostname github.com
+          git push "https://github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/fix/dashboard-html-cache
