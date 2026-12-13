@@ -1,0 +1,172 @@
+name: Build patched rc.52 image
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: patched-rc52-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'bloodarea/new-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION_TAG: v1.0.0-rc.52
+      IMAGE: ghcr.io/bloodarea/new-api
+      DEPLOY_BRANCH: deploy/rc.52
+    steps:
+      - name: Check out pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: QuantumNous/new-api
+          ref: 04dfcbb7128982d78b63a2ecb15f6d20c7305f44
+          path: source
+          persist-credentials: false
+
+      - name: Check out pinned fork tooling
+        uses: actions/checkout@v4
+        with:
+          ref: 780c338f81320d5f5784f08a4753ebaedaeabf40
+          path: tooling
+          persist-credentials: false
+
+      - name: Rebase and check the three runtime patches
+        working-directory: source
+        run: |
+          git apply --reject ../tooling/patches/01-channel-site-icon.patch ||
+            test "$(find controller web/src/i18n/locales -name '*.rej' | wc -l)" -eq 4
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          p = Path('controller/channel.go')
+          reject = p.with_suffix('.go.rej')
+          assert reject.exists() and reject.read_text().count('\n@@ ') == 1
+          old = '\n\t"maps"\n\t"net/http"\n\t"slices"\n'
+          new = '\n\t"io"\n\t"maps"\n\t"net/http"\n\t"net/url"\n\t"regexp"\n\t"slices"\n'
+          text = p.read_text()
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, new, 1))
+          reject.unlink()
+          for locale in ('en', 'zh-TW', 'zh'):
+              p = Path(f'web/src/i18n/locales/{locale}.json')
+              reject = p.with_suffix('.json.rej')
+              ending = '\n  }\n}\n'
+              text = p.read_text()
+              lines = [line[1:].rstrip(',') for line in reject.read_text().splitlines()
+                       if line.startswith('+    "') and not line.startswith('+    "By creating an account, you agree to our":')]
+              assert len(lines) == 8 and text.endswith(ending)
+              extra = json.loads('{' + ','.join(lines) + '}')
+              existing = json.loads(text)['translation']
+              assert not (existing.keys() & extra.keys())
+              result = text[:-len(ending)] + ',\n' + ',\n'.join(lines) + ending
+              assert json.loads(result)['translation'] == (existing | extra)
+              p.write_text(result)
+              reject.unlink()
+          PY
+          test -z "$(find . -name '*.rej' -print -quit)"
+          git apply --check ../tooling/patches/02-web-cache-ratelimit.patch
+          git apply ../tooling/patches/02-web-cache-ratelimit.patch
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('router/web-router.go')
+          old = 'c.Header("Cache-Control", "no-cache")'
+          text = p.read_text()
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'c.Header("Cache-Control", "no-store")', 1))
+          PY
+          git apply --check ../tooling/patches/04-systemone-relay.patch
+          git apply ../tooling/patches/04-systemone-relay.patch
+          mkdir -p deploy
+          cp ../tooling/deploy/Dockerfile deploy/Dockerfile
+          printf '%s' "$VERSION_TAG" > VERSION
+          git add -A
+          git diff --cached --check
+          grep -q 'func FetchChannelIcon' controller/channel.go
+          grep -q 'RelayFormatSystemOne' router/relay-router.go
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+          cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Build frontend
+        working-directory: source/web
+        env:
+          DISABLE_ESLINT_PLUGIN: 'true'
+          VITE_REACT_APP_VERSION: v1.0.0-rc.52
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Test retained patches and build backend
+        working-directory: source
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          go test ./controller ./relay/helper -run '^(TestParseIconFromHTML|TestSystemOneRequestKeepsRawBody|TestSystemOneRequestRequiresModel)$' -count=1
+          mkdir -p "$RUNNER_TEMP/new-api-runtime/licenses"
+          go build -ldflags "-s -w -X github.com/QuantumNous/new-api/common.Version=$VERSION_TAG" \
+            -o "$RUNNER_TEMP/new-api-runtime/new-api" .
+          cp LICENSE NOTICE THIRD-PARTY-LICENSES.md "$RUNNER_TEMP/new-api-runtime/licenses/"
+
+      - name: Build and smoke-test runtime image
+        working-directory: source
+        run: |
+          docker build --build-arg BASE_REGISTRY= -t "$IMAGE:$VERSION_TAG" \
+            -f deploy/Dockerfile "$RUNNER_TEMP/new-api-runtime"
+          id=$(docker run --rm -d -p 127.0.0.1::3000 "$IMAGE:$VERSION_TAG")
+          trap 'docker logs --tail 30 "$id"; docker rm -f "$id" >/dev/null || true' EXIT
+          url="http://$(docker port "$id" 3000/tcp)"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused "$url/api/status" >/dev/null
+          for path in / /index.html /__cache_smoke_route__; do
+            curl --fail --silent --show-error -D - -o /dev/null "$url$path" |
+              tr -d '\r' | grep -iE '^cache-control: no-store$'
+          done
+          asset=$(find web/dist/static -type f -name '*.js' -print -quit)
+          test -n "$asset"
+          curl --fail --silent --show-error -D - -o /dev/null "$url/${asset#web/dist/}" |
+            tr -d '\r' | grep -iE '^cache-control: max-age=604800$'
+
+      - name: Publish source branch without force
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "deploy: New API $VERSION_TAG with retained fork patches"
+          gh auth setup-git --hostname github.com
+          git push "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$DEPLOY_BRANCH"
+          echo "Patched source: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish only the versioned image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION_TAG"
+          docker buildx imagetools inspect "$IMAGE:$VERSION_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-api-v1.0.0-rc.52
+          path: ${{ runner.temp }}/new-api-runtime/new-api
+          retention-days: 14
